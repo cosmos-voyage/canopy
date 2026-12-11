@@ -1,0 +1,6 @@
+/target/
+*.pdb
+canopy.json
+portable
+.DS_Store
+Thumbs.db
