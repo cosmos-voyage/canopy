@@ -256,7 +256,14 @@ fn place_leaf_fan(
     if count == 0 {
         return;
     }
-    let tiers = [5usize, 6, 8, 10];
+    let tier_capacity = |row: usize| -> usize {
+        match row {
+            0 => 5,
+            1 => 6,
+            2 => 8,
+            _ => 10 + (row - 3) * 3,
+        }
+    };
     let canopy_dir = if grow_upward && tip.1 > safe_t + 120.0 {
         let up = -PI * 0.5;
         let diff = (up - base_ang + PI).rem_euclid(2.0 * PI) - PI;
@@ -268,12 +275,12 @@ fn place_leaf_fan(
     for (idx, item) in items.iter().enumerate() {
         let mut row = 0usize;
         let mut seen = 0usize;
-        while row + 1 < tiers.len() && idx >= seen + tiers[row] {
-            seen += tiers[row];
+        while idx >= seen + tier_capacity(row) {
+            seen += tier_capacity(row);
             row += 1;
         }
         let in_row = idx - seen;
-        let row_cnt = tiers[row].min(count - seen);
+        let row_cnt = tier_capacity(row).min(count - seen);
         let frac = if row_cnt <= 1 {
             0.5
         } else {
@@ -378,7 +385,11 @@ pub fn build_tree_layout(
         (trunk_angle - right_reach, trunk_angle + left_reach)
     };
     let main_base_len = (182.0 * v_scale).clamp(88.0, 195.0);
-    let threshold = data.settings.star_threshold.max(3);
+    let threshold = if data.settings.star_threshold == 0 {
+        usize::MAX
+    } else {
+        data.settings.star_threshold.max(1)
+    };
 
     for (bi, branch) in visible_branches.iter().enumerate() {
         let mut br_rng = SplitMix64::new(branch.id);
@@ -1175,5 +1186,46 @@ mod tests {
             .unwrap();
         assert!(b2_seg.is_collapsed);
         assert!(b2_seg.label.as_deref().unwrap().contains("▸ 工作 (1)"));
+    }
+
+    #[test]
+    fn custom_and_unlimited_star_threshold() {
+        let mut data = AppData::default();
+        let desk_id = data.ensure_inbox_branch(crate::model::InboxSource::Desktop);
+        for i in 0..10 {
+            data.add_item_to_target(
+                &format!(r"C:\Apps\Item{i}.exe"),
+                DropTargetNode::MainBranch(desk_id),
+            );
+        }
+
+        // Threshold = 8 -> 10 items collapse into 1 Star Fruit
+        data.settings.star_threshold = 8;
+        let l_star = build_tree_layout(&data, 1280.0, 720.0, 1100.0, 640.0);
+        assert_eq!(l_star.star_fruits.len(), 1);
+        assert_eq!(l_star.star_fruits[0].count, 10);
+        assert_eq!(l_star.leaves.len(), 0);
+
+        // Threshold = 15 -> 10 items stay expanded as leaves
+        data.settings.star_threshold = 15;
+        let l_leaves = build_tree_layout(&data, 1280.0, 720.0, 1100.0, 640.0);
+        assert_eq!(l_leaves.star_fruits.len(), 0);
+        assert_eq!(l_leaves.leaves.len(), 10);
+
+        // Threshold = 0 (unlimited) -> 35 items stay expanded inside viewport
+        for i in 10..35 {
+            data.add_item_to_target(
+                &format!(r"C:\Apps\Item{i}.exe"),
+                DropTargetNode::MainBranch(desk_id),
+            );
+        }
+        data.settings.star_threshold = 0;
+        let l_unlim = build_tree_layout(&data, 1280.0, 720.0, 1100.0, 640.0);
+        assert_eq!(l_unlim.star_fruits.len(), 0);
+        assert_eq!(l_unlim.leaves.len(), 35);
+        for leaf in &l_unlim.leaves {
+            assert!(leaf.x >= 28.0 && leaf.x <= 1280.0 - 28.0);
+            assert!(leaf.y >= 28.0 && leaf.y <= 720.0 - 28.0);
+        }
     }
 }

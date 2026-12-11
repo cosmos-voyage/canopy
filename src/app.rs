@@ -90,6 +90,8 @@ enum MenuAction {
     ClearIgnored,
     SetMode(TriggerMode),
     SetTheme(ThemeId),
+    SetStarThreshold(usize),
+    PromptStarThreshold,
     ToggleCloseOnLaunch,
     ToggleLockSeed,
     ToggleAutoStart,
@@ -1010,6 +1012,7 @@ impl App {
     fn build_common_settings_menu(&self) -> Vec<MenuItemSpec> {
         let cur_mode = self.data.settings.trigger_mode;
         let cur_theme = self.data.settings.theme;
+        let cur_thr = self.data.settings.star_threshold;
         let theme_items = ThemeId::all()
             .into_iter()
             .map(|tid| MenuItemSpec::Command {
@@ -1018,6 +1021,39 @@ impl App {
                 action: MenuAction::SetTheme(tid),
             })
             .collect();
+
+        let presets: &[(usize, &str)] = &[
+            (8, "8 项"),
+            (12, "12 项"),
+            (15, "15 项 (默认)"),
+            (25, "25 项"),
+            (40, "40 项"),
+            (0, "不限 (始终展开花叶)"),
+        ];
+        let mut threshold_items: Vec<MenuItemSpec> = presets
+            .iter()
+            .map(|&(val, lbl)| MenuItemSpec::Command {
+                label: lbl.to_string(),
+                checked: cur_thr == val,
+                action: MenuAction::SetStarThreshold(val),
+            })
+            .collect();
+        let is_custom_thr = !presets.iter().any(|&(val, _)| val == cur_thr);
+        threshold_items.push(MenuItemSpec::Separator);
+        threshold_items.push(MenuItemSpec::Command {
+            label: if is_custom_thr {
+                format!("自定义数值… (当前 {})", cur_thr)
+            } else {
+                "自定义数值…".to_string()
+            },
+            checked: is_custom_thr,
+            action: MenuAction::PromptStarThreshold,
+        });
+        let threshold_label = if cur_thr == 0 {
+            "✦ 星果阈值 (不限)".to_string()
+        } else {
+            format!("✦ 星果阈值 ({})", cur_thr)
+        };
 
         vec![
             MenuItemSpec::SubMenu {
@@ -1038,6 +1074,10 @@ impl App {
             MenuItemSpec::SubMenu {
                 label: "视觉主题".into(),
                 children: theme_items,
+            },
+            MenuItemSpec::SubMenu {
+                label: threshold_label,
+                children: threshold_items,
             },
             MenuItemSpec::Command {
                 label: "启动后自动收拢".into(),
@@ -1576,6 +1616,38 @@ impl App {
                 self.data.settings.theme = tid;
                 self.save_data();
                 self.paint();
+            }
+            MenuAction::SetStarThreshold(n) => {
+                self.data.settings.star_threshold = n;
+                self.save_data();
+                self.refresh_current_view();
+                if n == 0 {
+                    self.show_toast("星果阈值已设为：不限");
+                } else {
+                    self.show_toast(format!("星果阈值已设为：超过 {} 项", n));
+                }
+            }
+            MenuAction::PromptStarThreshold => {
+                let default_val = self.data.settings.star_threshold.to_string();
+                if let Some(raw) = self.prompt_and_execute(
+                    "自定义星果阈值",
+                    "单枝超过多少项时聚合成星果？（填 0 表示不限）",
+                    &default_val,
+                ) {
+                    if let Ok(parsed) = raw.trim().parse::<usize>() {
+                        let val = parsed.min(999);
+                        self.data.settings.star_threshold = val;
+                        self.save_data();
+                        self.refresh_current_view();
+                        if val == 0 {
+                            self.show_toast("星果阈值已设为：不限");
+                        } else {
+                            self.show_toast(format!("星果阈值已设为：超过 {} 项", val));
+                        }
+                    } else {
+                        self.show_toast("请输入非负整数（0 表示不限）");
+                    }
+                }
             }
             MenuAction::ToggleCloseOnLaunch => {
                 self.data.settings.close_on_launch = !self.data.settings.close_on_launch;
