@@ -424,7 +424,7 @@ impl App {
         }
         let was_retracting = self.mode == Mode::Retracting;
         self.ensure_renderer();
-        self.data.refresh_missing_flags();
+        self.data.refresh_local_missing_flags();
         self.rebuild_tree_layout();
         self.mode = Mode::Tree;
         self.expanded_at = Instant::now();
@@ -570,7 +570,7 @@ impl App {
     }
 
     fn refresh_current_view(&mut self) {
-        self.data.refresh_missing_flags();
+        self.data.refresh_local_missing_flags();
         match self.mode.clone() {
             Mode::Tree => {
                 self.rebuild_tree_layout();

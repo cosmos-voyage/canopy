@@ -827,6 +827,41 @@ impl AppData {
         n
     }
 
+    pub fn refresh_missing_flags_with_apps(
+        &mut self,
+        active_aumids: Option<&HashSet<String>>,
+    ) -> usize {
+        let mut missing_count = 0usize;
+        let mut check_item = |item: &mut LeafItem| {
+            if let Some(aumid) = crate::shortcut::extract_aumid(&item.path) {
+                if let Some(set) = active_aumids {
+                    item.missing = !set.contains(&aumid.to_lowercase());
+                }
+            } else {
+                item.missing = !Path::new(&item.path).exists();
+            }
+            if item.missing {
+                missing_count += 1;
+            }
+        };
+
+        for b in &mut self.branches {
+            for item in &mut b.items {
+                check_item(item);
+            }
+            for sb in &mut b.sub_branches {
+                for item in &mut sb.items {
+                    check_item(item);
+                }
+            }
+        }
+        missing_count
+    }
+
+    pub fn refresh_local_missing_flags(&mut self) -> usize {
+        self.refresh_missing_flags_with_apps(None)
+    }
+
     pub fn refresh_missing_flags(&mut self) -> usize {
         let has_apps_folder = self.branches.iter().any(|b| {
             b.items
@@ -843,36 +878,7 @@ impl AppData {
         } else {
             None
         };
-
-        let is_missing = |path: &str| -> bool {
-            if let Some(aumid) = crate::shortcut::extract_aumid(path) {
-                !active_aumids
-                    .as_ref()
-                    .map(|set| set.contains(&aumid.to_lowercase()))
-                    .unwrap_or(false)
-            } else {
-                !Path::new(path).exists()
-            }
-        };
-
-        let mut missing_count = 0usize;
-        for b in &mut self.branches {
-            for item in &mut b.items {
-                item.missing = is_missing(&item.path);
-                if item.missing {
-                    missing_count += 1;
-                }
-            }
-            for sb in &mut b.sub_branches {
-                for item in &mut sb.items {
-                    item.missing = is_missing(&item.path);
-                    if item.missing {
-                        missing_count += 1;
-                    }
-                }
-            }
-        }
-        missing_count
+        self.refresh_missing_flags_with_apps(active_aumids.as_ref())
     }
 
     pub fn withered_count(&self) -> usize {
@@ -1267,5 +1273,46 @@ mod tests {
         assert_eq!(sm.name, "开始菜单");
         assert_eq!(sm.items.len(), 1);
         assert_eq!(sm.items[0].name, "StartApp");
+    }
+
+    #[test]
+    fn local_missing_refresh_preserves_apps_folder_and_explicit_set_updates_it() {
+        let mut data = AppData::default();
+        let sm_id = data.ensure_inbox_branch(InboxSource::StartMenu);
+        let store_id = data.alloc_id();
+        let local_id = data.alloc_id();
+        let sm = data.branches.iter_mut().find(|b| b.id == sm_id).unwrap();
+        sm.items.push(LeafItem {
+            id: store_id,
+            name: "StoreApp".into(),
+            path: "shell:AppsFolder\\Vendor.StoreApp_12345!App".into(),
+            kind: ItemKind::AppShortcut,
+            missing: false,
+        });
+        sm.items.push(LeafItem {
+            id: local_id,
+            name: "MissingExe".into(),
+            path: r"C:\NonExistent\CanopyLocalMissingTest.exe".into(),
+            kind: ItemKind::AppShortcut,
+            missing: false,
+        });
+
+        // Local refresh checks filesystem items without resetting AppsFolder missing state
+        assert_eq!(data.refresh_local_missing_flags(), 1);
+        assert!(!data.find_item(store_id).unwrap().missing);
+        assert!(data.find_item(local_id).unwrap().missing);
+
+        // Mark StoreApp as missing via explicit active AUMID set, then verify local refresh keeps it
+        let empty_apps = HashSet::new();
+        assert_eq!(data.refresh_missing_flags_with_apps(Some(&empty_apps)), 2);
+        assert!(data.find_item(store_id).unwrap().missing);
+        assert_eq!(data.refresh_local_missing_flags(), 2);
+        assert!(data.find_item(store_id).unwrap().missing);
+
+        // Re-appearing in active set clears StoreApp missing flag
+        let mut active = HashSet::new();
+        active.insert("vendor.storeapp_12345!app".to_string());
+        assert_eq!(data.refresh_missing_flags_with_apps(Some(&active)), 1);
+        assert!(!data.find_item(store_id).unwrap().missing);
     }
 }

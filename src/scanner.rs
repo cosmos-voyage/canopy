@@ -297,7 +297,11 @@ pub fn import_shortcuts(data: &mut AppData) -> ImportSummary {
         &mut seen_names,
     );
 
-    let missing_count = data.refresh_missing_flags();
+    let active_aumids: HashSet<String> = apps_entries
+        .iter()
+        .map(|e| e.aumid.to_lowercase())
+        .collect();
+    let missing_count = data.refresh_missing_flags_with_apps(Some(&active_aumids));
     ImportSummary {
         added_desktop,
         added_start_menu,
