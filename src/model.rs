@@ -59,6 +59,9 @@ pub enum ItemKind {
 
 impl ItemKind {
     pub fn from_path(path: &str) -> Self {
+        if crate::shortcut::is_apps_folder_path(path) {
+            return Self::AppShortcut;
+        }
         let p = Path::new(path);
         let ext = p
             .extension()
@@ -188,6 +191,7 @@ pub struct Settings {
     pub hotkey_vk: u32,
     pub auto_start: bool,
     pub lock_seed_pos: bool,
+    pub show_branch_labels: bool,
 }
 
 impl Default for Settings {
@@ -204,8 +208,20 @@ impl Default for Settings {
             hotkey_vk: 0xC0,    // VK_OEM_3 (`~)
             auto_start: false,
             lock_seed_pos: false,
+            show_branch_labels: true,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddItemResult {
+    Added(u64),
+    Duplicate {
+        existing_id: u64,
+        existing_name: String,
+        branch_label: String,
+    },
+    InvalidTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,8 +256,18 @@ impl Default for AppData {
 }
 
 pub fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim().trim_end_matches(['\\', '/']);
-    trimmed.to_ascii_lowercase()
+    if let Some(aumid) = crate::shortcut::extract_aumid(path) {
+        return format!("shell:appsfolder\\{}", aumid.to_lowercase());
+    }
+    let mut normalized = path.trim().replace('/', "\\");
+    while normalized.ends_with('\\') {
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
 }
 
 pub fn default_display_name(path: &str) -> String {
@@ -294,16 +320,23 @@ impl AppData {
         id
     }
 
+    #[allow(dead_code)]
     pub fn load_from(path: &Path) -> (Self, bool) {
+        let (data, is_new, _) = Self::load_from_with_info(path);
+        (data, is_new)
+    }
+
+    pub fn load_from_with_info(path: &Path) -> (Self, bool, usize) {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(mut data) = serde_json::from_str::<AppData>(&raw) {
                 data.ensure_next_id_consistent();
                 data.migrate_legacy_sprout_inbox();
+                let deduped = data.deduplicate_existing_items();
                 data.refresh_missing_flags();
-                return (data, false);
+                return (data, false, deduped);
             }
         }
-        (Self::default(), true)
+        (Self::default(), true, 0)
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -590,18 +623,83 @@ impl AppData {
         None
     }
 
-    fn take_item_by_norm_path(&mut self, norm: &str) -> Option<LeafItem> {
-        for b in &mut self.branches {
-            if let Some(pos) = b.items.iter().position(|i| normalize_path(&i.path) == norm) {
-                return Some(b.items.remove(pos));
+    pub fn find_item_by_identity(&self, identity_key: &str) -> Option<(u64, String, String)> {
+        if identity_key.is_empty() {
+            return None;
+        }
+        for b in &self.branches {
+            for it in &b.items {
+                if crate::shortcut::item_identity_key(&it.path) == identity_key {
+                    return Some((it.id, it.name.clone(), b.name.clone()));
+                }
             }
-            for sb in &mut b.sub_branches {
-                if let Some(pos) = sb.items.iter().position(|i| normalize_path(&i.path) == norm) {
-                    return Some(sb.items.remove(pos));
+            for sb in &b.sub_branches {
+                for it in &sb.items {
+                    if crate::shortcut::item_identity_key(&it.path) == identity_key {
+                        return Some((
+                            it.id,
+                            it.name.clone(),
+                            format!("{} / {}", b.name, sb.name),
+                        ));
+                    }
                 }
             }
         }
         None
+    }
+
+    pub fn deduplicate_existing_items(&mut self) -> usize {
+        let mut seen = HashSet::new();
+        let mut removed = 0usize;
+
+        let retain_unique = |items: &mut Vec<LeafItem>, seen: &mut HashSet<String>, removed: &mut usize| {
+            items.retain(|it| {
+                let key = crate::shortcut::item_identity_key(&it.path);
+                if key.is_empty() || seen.insert(key) {
+                    true
+                } else {
+                    *removed += 1;
+                    false
+                }
+            });
+        };
+
+        // Pass 1: Keep items in user custom branches first
+        for b in &mut self.branches {
+            if b.is_imported_branch() {
+                continue;
+            }
+            retain_unique(&mut b.items, &mut seen, &mut removed);
+            for sb in &mut b.sub_branches {
+                retain_unique(&mut sb.items, &mut seen, &mut removed);
+            }
+        }
+
+        // Pass 2: Deduplicate imported branches (Desktop before StartMenu, then others)
+        for src in [Some(InboxSource::Desktop), Some(InboxSource::StartMenu), None] {
+            for b in &mut self.branches {
+                if !b.is_imported_branch() {
+                    continue;
+                }
+                if src.is_some() && b.inbox_source != src {
+                    continue;
+                }
+                if src.is_none()
+                    && matches!(
+                        b.inbox_source,
+                        Some(InboxSource::Desktop) | Some(InboxSource::StartMenu)
+                    )
+                {
+                    continue;
+                }
+                retain_unique(&mut b.items, &mut seen, &mut removed);
+                for sb in &mut b.sub_branches {
+                    retain_unique(&mut sb.items, &mut seen, &mut removed);
+                }
+            }
+        }
+
+        removed
     }
 
     fn target_exists(&self, target: DropTargetNode) -> bool {
@@ -635,39 +733,48 @@ impl AppData {
     }
 
     /// Adds a file/folder/shortcut path to the target branch or sub-branch.
-    /// Removes from `ignored_paths` if present and deduplicates across the whole tree
-    /// by moving an existing item with the same normalized path instead of duplicating.
-    pub fn add_item_to_target(&mut self, path: &str, target: DropTargetNode) -> Option<u64> {
+    /// Removes from `ignored_paths` if present and blocks duplicates across the whole tree
+    /// using target + arguments identity matching.
+    pub fn add_item_to_target_checked(&mut self, path: &str, target: DropTargetNode) -> AddItemResult {
         let trimmed = path.trim();
         if trimmed.is_empty() || !self.target_exists(target) {
-            return None;
+            return AddItemResult::InvalidTarget;
+        }
+        let key = crate::shortcut::item_identity_key(trimmed);
+        if let Some((existing_id, existing_name, branch_label)) = self.find_item_by_identity(&key) {
+            return AddItemResult::Duplicate {
+                existing_id,
+                existing_name,
+                branch_label,
+            };
         }
         let norm = normalize_path(trimmed);
-        self.ignored_paths.retain(|p| normalize_path(p) != norm);
+        self.ignored_paths.retain(|p| {
+            normalize_path(p) != norm && crate::shortcut::item_identity_key(p) != key
+        });
 
-        let mut item = if let Some(mut existing) = self.take_item_by_norm_path(&norm) {
-            existing.path = trimmed.to_string();
-            existing.kind = ItemKind::from_path(trimmed);
-            existing.missing = !Path::new(trimmed).exists();
-            existing
-        } else {
-            let id = self.alloc_id();
-            LeafItem {
-                id,
-                name: default_display_name(trimmed),
-                path: trimmed.to_string(),
-                kind: ItemKind::from_path(trimmed),
-                missing: !Path::new(trimmed).exists(),
-            }
+        let id = self.alloc_id();
+        let mut item = LeafItem {
+            id,
+            name: default_display_name(trimmed),
+            path: trimmed.to_string(),
+            kind: ItemKind::from_path(trimmed),
+            missing: !crate::shortcut::item_path_exists(trimmed),
         };
-        let id = item.id;
         if item.name.trim().is_empty() {
             item.name = default_display_name(trimmed);
         }
         if self.push_item_to_target(item, target) {
-            Some(id)
+            AddItemResult::Added(id)
         } else {
-            None
+            AddItemResult::InvalidTarget
+        }
+    }
+
+    pub fn add_item_to_target(&mut self, path: &str, target: DropTargetNode) -> Option<u64> {
+        match self.add_item_to_target_checked(path, target) {
+            AddItemResult::Added(id) => Some(id),
+            _ => None,
         }
     }
 
@@ -721,17 +828,44 @@ impl AppData {
     }
 
     pub fn refresh_missing_flags(&mut self) -> usize {
+        let has_apps_folder = self.branches.iter().any(|b| {
+            b.items
+                .iter()
+                .any(|i| crate::shortcut::is_apps_folder_path(&i.path))
+                || b.sub_branches.iter().any(|sb| {
+                    sb.items
+                        .iter()
+                        .any(|i| crate::shortcut::is_apps_folder_path(&i.path))
+                })
+        });
+        let active_aumids = if has_apps_folder {
+            Some(crate::shortcut::active_apps_folder_aumids())
+        } else {
+            None
+        };
+
+        let is_missing = |path: &str| -> bool {
+            if let Some(aumid) = crate::shortcut::extract_aumid(path) {
+                !active_aumids
+                    .as_ref()
+                    .map(|set| set.contains(&aumid.to_lowercase()))
+                    .unwrap_or(false)
+            } else {
+                !Path::new(path).exists()
+            }
+        };
+
         let mut missing_count = 0usize;
         for b in &mut self.branches {
             for item in &mut b.items {
-                item.missing = !Path::new(&item.path).exists();
+                item.missing = is_missing(&item.path);
                 if item.missing {
                     missing_count += 1;
                 }
             }
             for sb in &mut b.sub_branches {
                 for item in &mut sb.items {
-                    item.missing = !Path::new(&item.path).exists();
+                    item.missing = is_missing(&item.path);
                     if item.missing {
                         missing_count += 1;
                     }
@@ -861,19 +995,140 @@ mod tests {
         assert!(data.ignored_paths.is_empty());
         assert_eq!(data.all_normalized_paths().len(), 1);
 
-        // Adding same path to another branch moves it instead of duplicating
+        // Adding same path to another branch is blocked and leaves original item in place
         let life_id = data.add_branch("生活");
-        let id3 = data
-            .add_item_to_target(
-                r"c:\users\public\desktop\example.lnk\",
-                DropTargetNode::MainBranch(life_id),
-            )
-            .unwrap();
-        assert_eq!(id2, id3);
+        let res = data.add_item_to_target_checked(
+            r"c:\users\public\desktop\example.lnk\",
+            DropTargetNode::MainBranch(life_id),
+        );
+        assert!(matches!(
+            res,
+            AddItemResult::Duplicate { existing_id, .. } if existing_id == id2
+        ));
         let work = data.branches.iter().find(|b| b.id == work_id).unwrap();
         let life = data.branches.iter().find(|b| b.id == life_id).unwrap();
-        assert_eq!(work.items.len(), 0);
-        assert_eq!(life.items.len(), 1);
+        assert_eq!(work.items.len(), 1);
+        assert_eq!(life.items.len(), 0);
+    }
+
+    fn create_test_lnk(lnk_path: &Path, target: &str, args: &str) {
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let _com = crate::shortcut::ComGuard::init();
+        let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let t_w = to_w(target);
+            link.SetPath(PCWSTR(t_w.as_ptr())).unwrap();
+            if !args.is_empty() {
+                let a_w = to_w(args);
+                link.SetArguments(PCWSTR(a_w.as_ptr())).unwrap();
+            }
+            let pf: IPersistFile = link.cast().unwrap();
+            let p_w = to_w(&lnk_path.to_string_lossy());
+            pf.Save(PCWSTR(p_w.as_ptr()), true).unwrap();
+        }
+    }
+
+    #[test]
+    fn smart_shortcut_dedup_by_target_and_args() {
+        let dir = std::env::temp_dir().join(format!("canopy_lnk_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lnk_a = dir.join("NotepadA.lnk");
+        let lnk_b = dir.join("NotepadB.lnk");
+        let lnk_diff_args = dir.join("NotepadHosts.lnk");
+        let url_a = dir.join("DocsA.url");
+        let url_b = dir.join("DocsB.url");
+
+        create_test_lnk(&lnk_a, r"C:\Windows\System32\notepad.exe", "");
+        create_test_lnk(&lnk_b, r"C:\Windows\System32\notepad.exe", "");
+        create_test_lnk(&lnk_diff_args, r"C:\Windows\System32\notepad.exe", r"C:\Windows\System32\drivers\etc\hosts");
+        std::fs::write(&url_a, "[InternetShortcut]\r\nURL=https://example.com/\r\n").unwrap();
+        std::fs::write(&url_b, "[InternetShortcut]\r\nURL=https://EXAMPLE.COM\r\n").unwrap();
+
+        let mut data = AppData::default();
+        let work_id = data.add_branch("工作");
+        let life_id = data.add_branch("生活");
+
+        // 1. Add lnk_a -> succeeds
+        assert!(matches!(
+            data.add_item_to_target_checked(&lnk_a.to_string_lossy(), DropTargetNode::MainBranch(work_id)),
+            AddItemResult::Added(_)
+        ));
+        // 2. Add lnk_b (different .lnk path, same target + empty args) -> Duplicate
+        assert!(matches!(
+            data.add_item_to_target_checked(&lnk_b.to_string_lossy(), DropTargetNode::MainBranch(life_id)),
+            AddItemResult::Duplicate { .. }
+        ));
+        // 3. Add raw notepad.exe -> Duplicate with lnk_a
+        assert!(matches!(
+            data.add_item_to_target_checked(r"C:\Windows\System32\notepad.exe", DropTargetNode::MainBranch(life_id)),
+            AddItemResult::Duplicate { .. }
+        ));
+        // 4. Add lnk_diff_args (same target, different args) -> Allowed
+        assert!(matches!(
+            data.add_item_to_target_checked(&lnk_diff_args.to_string_lossy(), DropTargetNode::MainBranch(work_id)),
+            AddItemResult::Added(_)
+        ));
+        // 5. Add url_a then url_b -> url_b blocked as Duplicate
+        assert!(matches!(
+            data.add_item_to_target_checked(&url_a.to_string_lossy(), DropTargetNode::MainBranch(work_id)),
+            AddItemResult::Added(_)
+        ));
+        assert!(matches!(
+            data.add_item_to_target_checked(&url_b.to_string_lossy(), DropTargetNode::MainBranch(life_id)),
+            AddItemResult::Duplicate { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deduplicate_existing_items_prefers_user_custom_branch() {
+        let mut data = AppData::default();
+        let desk_id = data.ensure_inbox_branch(InboxSource::Desktop);
+        let work_id = data.add_branch("工作");
+
+        let id1 = data.alloc_id();
+        data.branches.iter_mut().find(|b| b.id == desk_id).unwrap().items.push(LeafItem {
+            id: id1,
+            name: "Notepad".into(),
+            path: r"C:\Windows\System32\notepad.exe".into(),
+            kind: ItemKind::AppShortcut,
+            missing: false,
+        });
+        let id2 = data.alloc_id();
+        data.branches.iter_mut().find(|b| b.id == work_id).unwrap().items.push(LeafItem {
+            id: id2,
+            name: "记事本".into(),
+            path: r"c:\windows\system32\notepad.exe\".into(),
+            kind: ItemKind::AppShortcut,
+            missing: false,
+        });
+
+        let removed = data.deduplicate_existing_items();
+        assert_eq!(removed, 1);
+        assert_eq!(data.branches.iter().find(|b| b.id == desk_id).unwrap().items.len(), 0);
+        let work = data.branches.iter().find(|b| b.id == work_id).unwrap();
+        assert_eq!(work.items.len(), 1);
+        assert_eq!(work.items[0].name, "记事本");
+    }
+
+    #[test]
+    fn show_branch_labels_defaults_true_and_round_trips() {
+        let mut data = AppData::default();
+        assert!(data.settings.show_branch_labels);
+        data.settings.show_branch_labels = false;
+        let json = serde_json::to_string(&data).unwrap();
+        let parsed: AppData = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.settings.show_branch_labels);
     }
 
     #[test]

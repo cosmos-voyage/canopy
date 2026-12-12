@@ -810,6 +810,9 @@ impl Renderer {
 
             // 5. Branch labels (drawn above twigs, beneath hovered tooltip)
             for seg in &st.layout.segments {
+                if !seg.label_always_visible {
+                    continue;
+                }
                 if let Some(lbl) = &seg.label {
                     let p = ((st.anim_time - seg.t0) / seg.dur).clamp(0.0, 1.0);
                     if p > 0.72 {
@@ -939,6 +942,40 @@ impl Renderer {
                         st.palette.star_fruit_core,
                         st.palette.label_text,
                     );
+                }
+            } else if let Some(hov_br) = st.hovered_branch {
+                if let Some(seg) = st
+                    .layout
+                    .segments
+                    .iter()
+                    .find(|s| s.node_ref == Some(hov_br) && !s.label_always_visible)
+                {
+                    if let Some(lbl) = &seg.label {
+                        let is_main = seg.depth <= 1;
+                        let fmt = if is_main { &self.fmt_label } else { &self.fmt_small };
+                        let ph = if is_main { 24.0 } else { 20.0 };
+                        let tw = self.measure_text_width(lbl, fmt).min(520.0);
+                        let half = (tw + 18.0) * 0.5;
+                        let tx = seg
+                            .label_pos
+                            .0
+                            .clamp(half + 8.0, (st.logical_w - half - 8.0).max(half + 8.0));
+                        let ty = seg
+                            .label_pos
+                            .1
+                            .clamp(ph * 0.5 + 4.0, (st.logical_h - ph * 0.5 - 4.0).max(ph * 0.5 + 4.0));
+                        self.draw_pill_sized(
+                            lbl,
+                            tx,
+                            ty,
+                            fmt,
+                            ph,
+                            1.5,
+                            st.palette.label_bg,
+                            st.palette.star_fruit_core,
+                            st.palette.label_text,
+                        );
+                    }
                 }
             }
 

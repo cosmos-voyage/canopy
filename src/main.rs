@@ -8,6 +8,7 @@ mod layout;
 mod model;
 mod render;
 mod scanner;
+mod shortcut;
 mod theme;
 mod tray;
 

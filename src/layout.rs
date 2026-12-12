@@ -43,6 +43,7 @@ pub struct BranchSegment {
     pub node_ref: Option<BranchRef>,
     pub label: Option<String>,
     pub label_pos: (f32, f32),
+    pub label_always_visible: bool,
     pub is_sprout_inbox: bool,
     pub is_collapsed: bool,
 }
@@ -128,6 +129,7 @@ fn make_curved_segment(
     rng: &mut SplitMix64,
     node_ref: Option<BranchRef>,
     label: Option<String>,
+    label_always_visible: bool,
     is_sprout_inbox: bool,
     is_collapsed: bool,
 ) -> BranchSegment {
@@ -152,6 +154,7 @@ fn make_curved_segment(
         node_ref,
         label,
         label_pos,
+        label_always_visible,
         is_sprout_inbox,
         is_collapsed,
     }
@@ -213,7 +216,7 @@ fn compute_canopy_bounds(layout: &TreeLayout) -> (f32, f32, f32, f32) {
         }
         include(seg.c.0 - 8.0, seg.c.0 + 8.0, seg.c.1 - 8.0, seg.c.1 + 8.0);
         include(seg.p1.0 - 8.0, seg.p1.0 + 8.0, seg.p1.1 - 8.0, seg.p1.1 + 8.0);
-        if seg.label.is_some() {
+        if seg.label.is_some() && seg.label_always_visible {
             include(
                 seg.label_pos.0 - 42.0,
                 seg.label_pos.0 + 42.0,
@@ -371,6 +374,7 @@ pub fn build_tree_layout(
         None,
         false,
         false,
+        false,
     );
     let trunk_tip = trunk_seg.p1;
     layout.segments.push(trunk_seg);
@@ -426,6 +430,7 @@ pub fn build_tree_layout(
             &mut br_rng,
             Some(BranchRef::MainBranch(branch.id)),
             Some(main_label),
+            data.settings.show_branch_labels || branch.collapsed,
             branch.is_imported_branch(),
             branch.collapsed,
         );
@@ -482,6 +487,7 @@ pub fn build_tree_layout(
                     &mut sb_rng,
                     Some(BranchRef::SubBranch(sb.id)),
                     Some(sb.name.clone()),
+                    data.settings.show_branch_labels,
                     branch.is_imported_branch(),
                     false,
                 );
@@ -547,6 +553,7 @@ pub fn build_tree_layout(
                     &mut ext_rng,
                     None,
                     None,
+                    false,
                     branch.is_imported_branch(),
                     false,
                 );
@@ -714,7 +721,7 @@ pub fn build_tree_layout(
                 leaf.y += (dy / d) * push;
             }
             for seg in &layout.segments {
-                if seg.label.is_some() {
+                if seg.label.is_some() && seg.label_always_visible {
                     let ldx = leaf.x - seg.label_pos.0;
                     let ldy = leaf.y - seg.label_pos.1;
                     let ld = (ldx * ldx + ldy * ldy).sqrt();
@@ -825,6 +832,32 @@ fn alpha_bucket_label(name: &str) -> &'static str {
     }
 }
 
+fn push_alpha_bucketed_groups<'a>(
+    items: &'a [LeafItem],
+    raw_groups: &mut Vec<(String, Vec<&'a LeafItem>)>,
+) {
+    let mut sorted: Vec<&LeafItem> = items.iter().collect();
+    sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let buckets = ["0 – 9", "A – F", "G – M", "N – S", "T – Z", "中文 / 其他"];
+    for bk in buckets {
+        let chunk: Vec<&LeafItem> = sorted
+            .iter()
+            .copied()
+            .filter(|it| alpha_bucket_label(&it.name) == bk)
+            .collect();
+        if !chunk.is_empty() {
+            // Split very large buckets into sub-constellations of <= 12 stars
+            if chunk.len() > 12 {
+                for (ci, part) in chunk.chunks(12).enumerate() {
+                    raw_groups.push((format!("{} ({})", bk, ci + 1), part.to_vec()));
+                }
+            } else {
+                raw_groups.push((bk.to_string(), chunk));
+            }
+        }
+    }
+}
+
 pub fn build_sky_layout(data: &AppData, target: StarSkyTarget, search_query: &str) -> SkyLayout {
     let mut raw_groups: Vec<(String, Vec<&LeafItem>)> = Vec::new();
     let mut title = String::from("星果夜空");
@@ -834,7 +867,11 @@ pub fn build_sky_layout(data: &AppData, target: StarSkyTarget, search_query: &st
             if let Some(b) = data.branches.iter().find(|b| b.id == bid) {
                 title = format!("{} · 星空", b.name);
                 if !b.items.is_empty() {
-                    raw_groups.push((b.name.clone(), b.items.iter().collect()));
+                    if b.items.len() > 12 {
+                        push_alpha_bucketed_groups(&b.items, &mut raw_groups);
+                    } else {
+                        raw_groups.push((b.name.clone(), b.items.iter().collect()));
+                    }
                 }
                 for sb in &b.sub_branches {
                     if !sb.items.is_empty() {
@@ -847,29 +884,7 @@ pub fn build_sky_layout(data: &AppData, target: StarSkyTarget, search_query: &st
             for b in &data.branches {
                 if let Some(sb) = b.sub_branches.iter().find(|sb| sb.id == sid) {
                     title = format!("{} / {} · 星空", b.name, sb.name);
-                    let mut sorted: Vec<&LeafItem> = sb.items.iter().collect();
-                    sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                    let buckets = ["0 – 9", "A – F", "G – M", "N – S", "T – Z", "中文 / 其他"];
-                    for bk in buckets {
-                        let chunk: Vec<&LeafItem> = sorted
-                            .iter()
-                            .copied()
-                            .filter(|it| alpha_bucket_label(&it.name) == bk)
-                            .collect();
-                        if !chunk.is_empty() {
-                            // Split very large buckets into sub-constellations of <= 12 stars
-                            if chunk.len() > 12 {
-                                for (ci, part) in chunk.chunks(12).enumerate() {
-                                    raw_groups.push((
-                                        format!("{} ({})", bk, ci + 1),
-                                        part.to_vec(),
-                                    ));
-                                }
-                            } else {
-                                raw_groups.push((bk.to_string(), chunk));
-                            }
-                        }
-                    }
+                    push_alpha_bucketed_groups(&sb.items, &mut raw_groups);
                     break;
                 }
             }
@@ -1227,5 +1242,72 @@ mod tests {
             assert!(leaf.x >= 28.0 && leaf.x <= 1280.0 - 28.0);
             assert!(leaf.y >= 28.0 && leaf.y <= 720.0 - 28.0);
         }
+    }
+
+    #[test]
+    fn branch_labels_hidden_except_collapsed() {
+        let mut data = AppData::default();
+        let desk_id = data.ensure_inbox_branch(crate::model::InboxSource::Desktop);
+        let work_id = data.add_branch("工作");
+        let sub_id = data.add_sub_branch(work_id, "开发").unwrap();
+        assert_eq!(data.toggle_branch_collapsed(desk_id), Some(true));
+
+        data.settings.show_branch_labels = false;
+        let layout = build_tree_layout(&data, 1280.0, 720.0, 1100.0, 640.0);
+
+        let desk_seg = layout
+            .segments
+            .iter()
+            .find(|s| s.node_ref == Some(BranchRef::MainBranch(desk_id)))
+            .unwrap();
+        assert!(desk_seg.label.is_some());
+        assert!(desk_seg.label_always_visible);
+
+        let work_seg = layout
+            .segments
+            .iter()
+            .find(|s| s.node_ref == Some(BranchRef::MainBranch(work_id)))
+            .unwrap();
+        assert_eq!(work_seg.label.as_deref(), Some("工作"));
+        assert!(!work_seg.label_always_visible);
+
+        let sub_seg = layout
+            .segments
+            .iter()
+            .find(|s| s.node_ref == Some(BranchRef::SubBranch(sub_id)))
+            .unwrap();
+        assert_eq!(sub_seg.label.as_deref(), Some("开发"));
+        assert!(!sub_seg.label_always_visible);
+    }
+
+    #[test]
+    fn main_branch_sky_splits_large_item_list_into_constellations() {
+        let mut data = AppData::default();
+        let sm_id = data.ensure_inbox_branch(crate::model::InboxSource::StartMenu);
+        let names = [
+            "Alpha", "Beta", "Gamma", "Hulu", "Intel", "Keeper", "Loom", "Node", "Open",
+            "Python", "Rust", "Slack", "Terminal", "微信", "1Password",
+        ];
+        for (idx, nm) in names.iter().enumerate() {
+            let id = data.alloc_id();
+            let sm = data.branches.iter_mut().find(|b| b.id == sm_id).unwrap();
+            sm.items.push(LeafItem {
+                id,
+                name: (*nm).into(),
+                path: format!("shell:AppsFolder\\Vendor.{nm}_{idx}!App"),
+                kind: ItemKind::AppShortcut,
+                missing: false,
+            });
+        }
+
+        let sky = build_sky_layout(&data, StarSkyTarget::MainBranch(sm_id), "vendor.wechat");
+        assert_eq!(sky.stars.len(), 15);
+        assert!(sky.constellations.len() >= 4);
+
+        let sky_name = build_sky_layout(&data, StarSkyTarget::MainBranch(sm_id), "微信");
+        assert_eq!(sky_name.match_count, 1);
+
+        let sky_pkg = build_sky_layout(&data, StarSkyTarget::MainBranch(sm_id), "vendor.terminal");
+        assert_eq!(sky_pkg.match_count, 1);
     }
 }

@@ -6,7 +6,8 @@ use crate::layout::{
     TreeLayout,
 };
 use crate::model::{
-    resolve_config_path, AppData, DropTargetNode, ItemKind, LeafItem, ThemeId, TriggerMode,
+    resolve_config_path, AddItemResult, AppData, DropTargetNode, ItemKind, LeafItem, ThemeId,
+    TriggerMode,
 };
 use crate::render::{DragVisual, Renderer, SeedSurface, SkyRenderState, TreeRenderState};
 use crate::scanner::import_shortcuts;
@@ -93,6 +94,7 @@ enum MenuAction {
     SetStarThreshold(usize),
     PromptStarThreshold,
     ToggleCloseOnLaunch,
+    ToggleBranchLabels,
     ToggleLockSeed,
     ToggleAutoStart,
     OpenConfig,
@@ -216,6 +218,22 @@ fn window_scale(hwnd: HWND) -> f32 {
 }
 
 fn shell_open(path: &str, verb: &str) {
+    if crate::shortcut::is_apps_folder_path(path) {
+        let exp = wide("explorer.exe");
+        let p = wide(path);
+        let open = wide("open");
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                PCWSTR(open.as_ptr()),
+                PCWSTR(exp.as_ptr()),
+                PCWSTR(p.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
     let v = wide(verb);
     let p = wide(path);
     unsafe {
@@ -770,7 +788,7 @@ impl App {
     fn hit_branch(&self, lx: f32, ly: f32) -> Option<BranchRef> {
         for seg in self.layout.segments.iter().rev() {
             if let Some(nr) = seg.node_ref {
-                if seg.label.is_some() {
+                if seg.label.is_some() && seg.label_always_visible {
                     let dx = (lx - seg.label_pos.0).abs();
                     let dy = (ly - seg.label_pos.1).abs();
                     if dx < 54.0 && dy < 16.0 {
@@ -896,6 +914,8 @@ impl App {
                     let lx = (screen_x - self.work_px.left) as f32 / self.scale;
                     let ly = (screen_y - self.work_px.top) as f32 / self.scale;
                     let mut count = 0usize;
+                    let mut skipped = 0usize;
+                    let mut last_dup: Option<(String, String)> = None;
                     let target = self
                         .nearest_drop_target(lx, ly, false)
                         .and_then(|(nr, lbl, _)| {
@@ -913,14 +933,39 @@ impl App {
                             (DropTargetNode::MainBranch(id), name)
                         });
                     for p in paths {
-                        if self.data.add_item_to_target(&p, target.0).is_some() {
-                            count += 1;
+                        match self.data.add_item_to_target_checked(&p, target.0) {
+                            AddItemResult::Added(_) => count += 1,
+                            AddItemResult::Duplicate {
+                                existing_name,
+                                branch_label,
+                                ..
+                            } => {
+                                skipped += 1;
+                                last_dup = Some((existing_name, branch_label));
+                            }
+                            AddItemResult::InvalidTarget => {}
                         }
                     }
-                    self.save_data();
-                    self.refresh_current_view();
                     if count > 0 {
+                        self.save_data();
+                        self.refresh_current_view();
+                    }
+                    if count > 0 && skipped > 0 {
+                        self.show_toast(format!(
+                            "已收纳 {} 项到「{}」，跳过 {} 项重复",
+                            count, target.1, skipped
+                        ));
+                    } else if count > 0 {
                         self.show_toast(format!("已收纳 {} 项到「{}」", count, target.1));
+                    } else if skipped == 1 {
+                        if let Some((ename, blabel)) = last_dup {
+                            self.show_toast(format!(
+                                "已存在相同快捷方式「{}」（位于「{}」），已跳过",
+                                ename, blabel
+                            ));
+                        }
+                    } else if skipped > 1 {
+                        self.show_toast(format!("已存在相同快捷方式，跳过 {} 项", skipped));
                     }
                 }
             }
@@ -1083,6 +1128,11 @@ impl App {
                 label: "启动后自动收拢".into(),
                 checked: self.data.settings.close_on_launch,
                 action: MenuAction::ToggleCloseOnLaunch,
+            },
+            MenuItemSpec::Command {
+                label: "显示枝干名称".into(),
+                checked: self.data.settings.show_branch_labels,
+                action: MenuAction::ToggleBranchLabels,
             },
             MenuItemSpec::Command {
                 label: "🔒 锁定种子位置".into(),
@@ -1342,6 +1392,11 @@ impl App {
     }
 
     fn show_item_menu(&mut self, sx: i32, sy: i32, item_id: u64) {
+        let is_apps_folder = self
+            .data
+            .find_item(item_id)
+            .map(|it| crate::shortcut::is_apps_folder_path(&it.path))
+            .unwrap_or(false);
         let targets = self.data.user_drop_targets();
         let move_items: Vec<MenuItemSpec> = targets
             .into_iter()
@@ -1352,24 +1407,24 @@ impl App {
             })
             .collect();
 
-        let mut items = vec![
-            MenuItemSpec::Command {
-                label: "🚀 打开".into(),
-                checked: false,
-                action: MenuAction::OpenItem(item_id),
-            },
-            MenuItemSpec::Command {
+        let mut items = vec![MenuItemSpec::Command {
+            label: "🚀 打开".into(),
+            checked: false,
+            action: MenuAction::OpenItem(item_id),
+        }];
+        if !is_apps_folder {
+            items.push(MenuItemSpec::Command {
                 label: "📂 打开所在目录".into(),
                 checked: false,
                 action: MenuAction::OpenContainingFolder(item_id),
-            },
-            MenuItemSpec::Command {
+            });
+            items.push(MenuItemSpec::Command {
                 label: "🛡️ 以管理员身份运行".into(),
                 checked: false,
                 action: MenuAction::RunAsAdmin(item_id),
-            },
-            MenuItemSpec::Separator,
-        ];
+            });
+        }
+        items.push(MenuItemSpec::Separator);
         if !move_items.is_empty() {
             items.push(MenuItemSpec::SubMenu {
                 label: "🌿 移动到…".into(),
@@ -1547,19 +1602,42 @@ impl App {
                 self.modal_open = false;
                 if let Some(files) = picked {
                     let mut count = 0usize;
+                    let mut skipped = 0usize;
+                    let mut last_dup: Option<(String, String)> = None;
                     for p in files {
-                        if self
+                        match self
                             .data
-                            .add_item_to_target(&p.to_string_lossy(), target)
-                            .is_some()
+                            .add_item_to_target_checked(&p.to_string_lossy(), target)
                         {
-                            count += 1;
+                            AddItemResult::Added(_) => count += 1,
+                            AddItemResult::Duplicate {
+                                existing_name,
+                                branch_label,
+                                ..
+                            } => {
+                                skipped += 1;
+                                last_dup = Some((existing_name, branch_label));
+                            }
+                            AddItemResult::InvalidTarget => {}
                         }
                     }
-                    self.save_data();
-                    self.refresh_current_view();
                     if count > 0 {
+                        self.save_data();
+                        self.refresh_current_view();
+                    }
+                    if count > 0 && skipped > 0 {
+                        self.show_toast(format!("已添加 {} 项，跳过 {} 项重复", count, skipped));
+                    } else if count > 0 {
                         self.show_toast(format!("已添加 {} 项", count));
+                    } else if skipped == 1 {
+                        if let Some((ename, blabel)) = last_dup {
+                            self.show_toast(format!(
+                                "已存在相同快捷方式「{}」（位于「{}」），已跳过",
+                                ename, blabel
+                            ));
+                        }
+                    } else if skipped > 1 {
+                        self.show_toast(format!("已存在相同快捷方式，跳过 {} 项", skipped));
                     }
                 }
             }
@@ -1568,14 +1646,26 @@ impl App {
                 let picked = rfd::FileDialog::new().pick_folder();
                 self.modal_open = false;
                 if let Some(folder) = picked {
-                    if self
+                    match self
                         .data
-                        .add_item_to_target(&folder.to_string_lossy(), target)
-                        .is_some()
+                        .add_item_to_target_checked(&folder.to_string_lossy(), target)
                     {
-                        self.save_data();
-                        self.refresh_current_view();
-                        self.show_toast("已添加文件夹");
+                        AddItemResult::Added(_) => {
+                            self.save_data();
+                            self.refresh_current_view();
+                            self.show_toast("已添加文件夹");
+                        }
+                        AddItemResult::Duplicate {
+                            existing_name,
+                            branch_label,
+                            ..
+                        } => {
+                            self.show_toast(format!(
+                                "已存在相同快捷方式「{}」（位于「{}」），已跳过",
+                                existing_name, branch_label
+                            ));
+                        }
+                        AddItemResult::InvalidTarget => {}
                     }
                 }
             }
@@ -1652,6 +1742,17 @@ impl App {
             MenuAction::ToggleCloseOnLaunch => {
                 self.data.settings.close_on_launch = !self.data.settings.close_on_launch;
                 self.save_data();
+            }
+            MenuAction::ToggleBranchLabels => {
+                self.data.settings.show_branch_labels = !self.data.settings.show_branch_labels;
+                let visible = self.data.settings.show_branch_labels;
+                self.save_data();
+                self.refresh_current_view();
+                self.show_toast(if visible {
+                    "已显示枝干名称"
+                } else {
+                    "已隐藏枝干名称（悬停枝干可查看）"
+                });
             }
             MenuAction::ToggleLockSeed => {
                 self.data.settings.lock_seed_pos = !self.data.settings.lock_seed_pos;
@@ -2483,9 +2584,11 @@ pub fn run_app() {
         RegisterClassW(&wc);
 
         let config_path = resolve_config_path();
-        let (mut data, is_first_run) = AppData::load_from(&config_path);
+        let (mut data, is_first_run, deduped) = AppData::load_from_with_info(&config_path);
         if is_first_run {
             import_shortcuts(&mut data);
+            let _ = data.save_to(&config_path);
+        } else if deduped > 0 {
             let _ = data.save_to(&config_path);
         }
 
