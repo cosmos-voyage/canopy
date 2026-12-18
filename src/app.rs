@@ -43,11 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -445,30 +445,20 @@ impl App {
         }
 
         self.set_noactivate(!steal_focus);
-        let w = (self.work_px.right - self.work_px.left).max(100);
-        let h = (self.work_px.bottom - self.work_px.top).max(100);
+        self.paint();
         unsafe {
             let flags = if steal_focus {
-                SWP_SHOWWINDOW
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
             } else {
-                SWP_SHOWWINDOW | SWP_NOACTIVATE
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
             };
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                self.work_px.left,
-                self.work_px.top,
-                w,
-                h,
-                flags,
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             if steal_focus {
                 let _ = SetForegroundWindow(self.hwnd);
             }
         }
         self.start_anim_timer();
         self.start_outside_watch_timer();
-        self.paint();
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -522,23 +512,21 @@ impl App {
         self.trunk_clicked = false;
         self.hover_cool_until = Instant::now() + Duration::from_millis(500);
         self.scale = window_scale(self.hwnd);
-        let sz = self.seed_px_size();
-        let (sx, sy) = self.current_seed_px_pos();
         self.set_noactivate(true);
+        self.stop_anim_timer();
+        self.stop_outside_watch_timer();
+        self.paint();
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_BOTTOM),
-                sx,
-                sy,
-                sz,
-                sz,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        self.stop_anim_timer();
-        self.stop_outside_watch_timer();
-        self.paint();
         self.renderer = None;
         unsafe {
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -1824,20 +1812,18 @@ impl App {
                 self.data.settings.seed_y = None;
                 self.save_data();
                 if self.mode == Mode::Seed {
-                    let sz = self.seed_px_size();
-                    let (sx, sy) = self.current_seed_px_pos();
+                    self.paint();
                     unsafe {
                         let _ = SetWindowPos(
                             self.hwnd,
                             Some(HWND_BOTTOM),
-                            sx,
-                            sy,
-                            sz,
-                            sz,
-                            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
                         );
                     }
-                    self.paint();
                 }
             }
             MenuAction::Quit => unsafe {
@@ -1976,19 +1962,6 @@ impl App {
                 if new_dpi > 0.0 {
                     self.scale = new_dpi / 96.0;
                     if self.mode == Mode::Seed {
-                        let sz = self.seed_px_size();
-                        let (sx, sy) = self.current_seed_px_pos();
-                        unsafe {
-                            let _ = SetWindowPos(
-                                self.hwnd,
-                                None,
-                                sx,
-                                sy,
-                                sz,
-                                sz,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
                         self.paint();
                     } else if self.mode == Mode::Tree {
                         self.refresh_current_view();
@@ -2596,7 +2569,7 @@ pub fn run_app() {
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             cls,
             w!("Canopy"),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             0,
             0,
             112,
@@ -2682,21 +2655,18 @@ pub fn run_app() {
             prev_esc_down: false,
         });
 
-        let sz = app.seed_px_size();
-        let (sx, sy) = app.current_seed_px_pos();
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_BOTTOM),
-            sx,
-            sy,
-            sz,
-            sz,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-
         let app_ptr = &mut *app as *mut App;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
         app.paint();
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 
         let mut msg = MSG::default();
