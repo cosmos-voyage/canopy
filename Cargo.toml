@@ -4,6 +4,11 @@ version = "0.3.3"
 edition = "2021"
 description = "Canopy (穹枝) — ultra-lightweight organic desktop organizer"
 license = "MIT"
+repository = "https://github.com/cosmos-voyage/canopy"
+homepage = "https://github.com/cosmos-voyage/canopy"
+readme = "README.md"
+keywords = ["windows", "desktop", "launcher", "win32", "organizer"]
+categories = ["gui", "os::windows-apis"]
 
 [profile.release]
 opt-level = "z"

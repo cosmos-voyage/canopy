@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -148,8 +149,12 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
             ..Default::default()
         };
         let _ = GetMonitorInfoW(hmon, &mut mi);
-        let w_px = 340;
-        let h_px = 148;
+        let dpi = GetDpiForWindow(owner);
+        let scale = if dpi == 0 { 1.0_f32 } else { dpi as f32 / 96.0 };
+        let sc = |v: i32| -> i32 { ((v as f32) * scale).round() as i32 };
+
+        let w_px = sc(340);
+        let h_px = sc(148);
         let x = (mi.rcWork.left + mi.rcWork.right - w_px) / 2;
         let y = (mi.rcWork.top + mi.rcWork.bottom - h_px) / 2;
 
@@ -172,7 +177,7 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
 
         let font_name = wide("Microsoft YaHei UI");
         let hfont: HFONT = CreateFontW(
-            -14,
+            -sc(14),
             0,
             0,
             0,
@@ -195,10 +200,10 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
             PCWSTR(static_cls.as_ptr()),
             PCWSTR(prompt_w.as_ptr()),
             WS_CHILD | WS_VISIBLE,
-            16,
-            14,
-            296,
-            20,
+            sc(16),
+            sc(14),
+            sc(296),
+            sc(20),
             Some(dlg),
             None,
             Some(hinst),
@@ -213,10 +218,10 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
             PCWSTR(edit_cls.as_ptr()),
             PCWSTR(init_w.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            16,
-            40,
-            296,
-            26,
+            sc(16),
+            sc(40),
+            sc(296),
+            sc(26),
             Some(dlg),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT as isize as *mut _)),
             Some(hinst),
@@ -231,10 +236,10 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
             PCWSTR(btn_cls.as_ptr()),
             PCWSTR(ok_w.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            152,
-            78,
-            76,
-            28,
+            sc(152),
+            sc(78),
+            sc(76),
+            sc(28),
             Some(dlg),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_OK as isize as *mut _)),
             Some(hinst),
@@ -248,10 +253,10 @@ pub fn prompt_text(owner: HWND, title: &str, prompt: &str, initial: &str) -> Opt
             PCWSTR(btn_cls.as_ptr()),
             PCWSTR(cancel_w.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            236,
-            78,
-            76,
-            28,
+            sc(236),
+            sc(78),
+            sc(76),
+            sc(28),
             Some(dlg),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_CANCEL as isize as *mut _)),
             Some(hinst),

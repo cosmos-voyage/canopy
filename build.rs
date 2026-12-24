@@ -11,11 +11,17 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
+    let arch_dir = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
+
     let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = std::fs::read_dir(kits_root) {
         let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         for ent in entries.flatten() {
-            let p = ent.path().join("x64").join("rc.exe");
+            let p = ent.path().join(arch_dir).join("rc.exe");
             if p.is_file() {
                 candidates.push((ent.file_name().to_string_lossy().into_owned(), p));
             }

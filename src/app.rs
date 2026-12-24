@@ -270,8 +270,10 @@ fn open_containing_folder(path: &str) {
 }
 
 impl App {
-    fn save_data(&self) {
-        let _ = self.data.save_to(&self.config_path);
+    fn save_data(&mut self) {
+        if let Err(err) = self.data.save_to(&self.config_path) {
+            self.show_toast(format!("保存配置失败：{err}"));
+        }
     }
 
     fn seed_px_size(&self) -> i32 {

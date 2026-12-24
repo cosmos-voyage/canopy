@@ -48,10 +48,10 @@
 
 ```powershell
 # 运行单元测试
-cargo test --offline
+cargo test --locked
 
 # 构建带图标与静态 CRT 的 Release 单文件（产物：target\release\canopy.exe）
-cargo build --release --offline
+cargo build --release --locked
 
 # （可选）导出无窗口预览渲染图
 .\target\release\canopy.exe --export-preview .\preview_out

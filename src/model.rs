@@ -327,27 +327,49 @@ impl AppData {
     }
 
     pub fn load_from_with_info(path: &Path) -> (Self, bool, usize) {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(mut data) = serde_json::from_str::<AppData>(&raw) {
-                data.ensure_next_id_consistent();
-                data.migrate_legacy_sprout_inbox();
-                let deduped = data.deduplicate_existing_items();
-                data.refresh_missing_flags();
-                return (data, false, deduped);
+        if path.exists() {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => match serde_json::from_str::<AppData>(&raw) {
+                    Ok(mut data) => {
+                        data.ensure_next_id_consistent();
+                        data.migrate_legacy_sprout_inbox();
+                        let deduped = data.deduplicate_existing_items();
+                        data.refresh_missing_flags();
+                        return (data, false, deduped);
+                    }
+                    Err(_) => {
+                        backup_corrupt_config(path);
+                    }
+                },
+                Err(_) => {
+                    backup_corrupt_config(path);
+                }
             }
         }
         (Self::default(), true, 0)
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(path, json)
+            .map_err(std::io::Error::other)?;
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        if let Err(err) = replace_config_file(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn ensure_next_id_consistent(&mut self) {
@@ -1315,4 +1337,93 @@ mod tests {
         assert_eq!(data.refresh_missing_flags_with_apps(Some(&active)), 1);
         assert!(!data.find_item(store_id).unwrap().missing);
     }
+
+    #[test]
+    fn save_to_writes_atomically_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "canopy_atomic_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = dir.join("canopy.json");
+        let tmp = cfg.with_extension("json.tmp");
+        let mut data = AppData::default();
+        data.add_branch("Work");
+        data.save_to(&cfg).expect("initial save");
+        assert!(cfg.exists());
+        assert!(!tmp.exists());
+
+        data.add_branch("Personal");
+        data.save_to(&cfg).expect("overwrite save");
+        assert!(!tmp.exists());
+        let (reloaded, is_new, _) = AppData::load_from_with_info(&cfg);
+        assert!(!is_new);
+        assert!(reloaded.branches.iter().any(|b| b.name == "Personal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_backs_up_corrupt_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "canopy_corrupt_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("canopy.json");
+        std::fs::write(&cfg, "{broken json").unwrap();
+
+        let (_, is_new, _) = AppData::load_from_with_info(&cfg);
+        assert!(is_new);
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("canopy.json.corrupt.") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{broken json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn backup_corrupt_config(path: &Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "canopy.json".to_string());
+    let backup_path = path.with_file_name(format!("{file_name}.corrupt.{ts}.bak"));
+    if std::fs::rename(path, &backup_path).is_err() {
+        let _ = std::fs::copy(path, &backup_path);
+    }
+}
+
+#[cfg(windows)]
+fn replace_config_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+}
+
+#[cfg(not(windows))]
+fn replace_config_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
 }

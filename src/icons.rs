@@ -7,7 +7,6 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IShellItemImageFactory, SHCreateItemFromParsingName,
@@ -41,7 +40,7 @@ impl IconLoader {
         let hwnd_raw = hwnd.0 as usize;
 
         std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com = crate::shortcut::ComGuard::init();
             while let Ok(paths) = req_rx.recv() {
                 let mut any_sent = false;
                 for p in paths {
@@ -64,7 +63,6 @@ impl IconLoader {
                     let _ = PostMessageW(Some(target), WM_APP_ICON_READY, WPARAM(0), LPARAM(0));
                 }
             }
-            CoUninitialize();
         });
 
         Self {
